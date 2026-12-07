@@ -400,6 +400,34 @@ function buildPair(nA, nB, moveA, moveB, startA, startB) {
   return prun;
 }
 
+// Pairwise phase-2 pruning table over two coordinates at once (BFS on the
+// product space, using the 10 G1 moves). Much stronger than either alone.
+function buildPair2(nA, nB, moveA, moveB, startA, startB) {
+  const N = nA * nB;
+  const prun = new Uint8Array(N).fill(255);
+  const q = new Int32Array(N);
+  let qh = 0;
+  let qt = 0;
+  prun[startA * nB + startB] = 0;
+  q[qt++] = startA * nB + startB;
+  while (qh < qt) {
+    const s = q[qh++];
+    const d = prun[s] + 1;
+    const a = (s / nB) | 0;
+    const b = s % nB;
+    const ab = a * 10;
+    const bb = b * 10;
+    for (let m = 0; m < 10; m++) {
+      const ni = moveA[ab + m] * nB + moveB[bb + m];
+      if (prun[ni] === 255) {
+        prun[ni] = d;
+        q[qt++] = ni;
+      }
+    }
+  }
+  return prun;
+}
+
 let twP;
 let flP;
 let slP;
@@ -409,6 +437,19 @@ let spP;
 let tfP; // (twist, flip)
 let tsP; // (twist, slice)
 let fsP; // (flip, slice)
+let cpsP; // phase-2 (corner perm, slice perm)
+let epsP; // phase-2 (edge perm, slice perm)
+// Strong phase-2 lower bound: max over single and pairwise tables.
+function h2of(cp, ep, sp) {
+  let h = cpP[cp];
+  if (epP[ep] > h) h = epP[ep];
+  if (spP[sp] > h) h = spP[sp];
+  const a = cpsP[cp * 24 + sp];
+  if (a > h) h = a;
+  const b = epsP[ep * 24 + sp];
+  if (b > h) h = b;
+  return h;
+}
 
 // Phase-1 heuristic: max over the three pairwise tables.
 function h1of(tw, fl, sl) {
@@ -514,6 +555,7 @@ const FALLBACK_ATTEMPT_NODES = 5000000; // node cap for one fallback attempt
 const FALLBACK_NODES = 20000000; // extra budget for the guaranteed fallback
 const PER_FIRST = 2000; // phase-1 solutions kept per (depth, first move)
 const START_BEST = 22; // only totals below this are improvements
+const DBG = !!process.env.SOLVER_DEBUG;
 
 let nodes = 0;
 let nodeLimit = 0;
@@ -560,11 +602,8 @@ function dfs2m(cp, ep, sp, depthLeft, L, used, lastFace, path) {
     return false; // exact distance known and too long: prune
   }
   if (depthLeft === 0) return false;
-  // Not in the table: distance >= P2D+1. Prune with the old heuristic too.
-  const a = cpP[cp];
-  const b = epP[ep];
-  const c = spP[sp];
-  const h = a > b ? (a > c ? a : c) : (b > c ? b : c);
+  // Not in the table: distance >= P2D+1. Prune with the heuristic too.
+  const h = h2of(cp, ep, sp);
   const lb = h > P2D + 1 ? h : P2D + 1;
   if (used + lb > L) return false;
   for (let j = 0; j < 10; j++) {
@@ -636,7 +675,7 @@ function solveCube(cube) {
         const cp = cpOf(g.cp);
         const ep = ep8Of(g.ep);
         const sp = slicePermOf(g.ep);
-        const h2 = Math.max(cpP[cp], epP[ep], spP[sp]);
+        const h2 = h2of(cp, ep, sp);
         cands.push({ mv, d1, cp, ep, sp, h2 });
       }
     }
@@ -654,12 +693,18 @@ function solveCube(cube) {
         cands.push({
           mv: sols[0], d1,
           cp: cpOf(g.cp), ep: ep8Of(g.ep), sp: slicePermOf(g.ep),
-          h2: Math.max(cpP[cpOf(g.cp)], epP[ep8Of(g.ep)], spP[slicePermOf(g.ep)]),
+          h2: h2of(cpOf(g.cp), ep8Of(g.ep), slicePermOf(g.ep)),
         });
         break;
       }
       if (aborted) break;
     }
+  }
+  if (DBG) {
+    const lbs = cands.map(c => c.d1 + c.h2).sort((a, b) => a - b);
+    const buckets = {};
+    for (const lb of lbs) buckets[lb] = (buckets[lb] || 0) + 1;
+    console.error(`enum: nodes=${nodes} cands=${cands.length} lbDist=${JSON.stringify(buckets)}`);
   }
   nodeLimit = PER_CUBE_NODES;
   aborted = nodes >= nodeLimit;
@@ -691,6 +736,7 @@ function solveCube(cube) {
       if (aborted) break;
     }
   }
+  if (DBG) console.error(`solve: bestLen=${best ? best.length : 'NONE'} totalNodes=${nodes}`);
   return best;
 }
 
@@ -705,14 +751,53 @@ spP = bfsPrune(SP_N, 0, spM2, 10);
 tfP = buildPair(TW_N, FL_N, twM, flM, 0, 0);
 tsP = buildPair(TW_N, SL_N, twM, slM, 0, SLICE_SOLVED);
 fsP = buildPair(FL_N, SL_N, flM, slM, 0, SLICE_SOLVED);
+cpsP = buildPair2(CP_N, SP_N, cpM2, spM2, 0, 0);
+epsP = buildPair2(EP_N, SP_N, epM2, spM2, 0, 0);
 buildP2DB();
+
+// ---------------------------------------------------------------------- multi-axis
+// Solve the same cube with three different phase-1 axes (UD, FB, RL) and keep
+// the shortest solution. A change of axis is a whole-cube rotation: the 54
+// facelets are permuted by P and the colours are renamed by C, so the
+// relabelled cube keeps the standard centres (U,R,F,D,L,B) and stays solvable
+// to the solver's standard target state. A plain position-only rotation would
+// permute the centres and make the cube unsolvable to that target. Moves found
+// in a relabelled frame map back through FM (new face -> original face);
+// the turn direction and power are unchanged (a rotation preserves orientation).
+// P/C/FM were derived from 3D cube geometry and verified: the solved cube maps
+// to itself, and mapped-back solutions were verified to solve the original
+// practice cubes with an independent facelet simulator.
+const P_FB = [53, 52, 51, 50, 49, 48, 47, 46, 45, 11, 14, 17, 10, 13, 16, 9, 12, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 19, 20, 21, 22, 23, 24, 25, 26, 42, 39, 36, 43, 40, 37, 44, 41, 38, 35, 34, 33, 32, 31, 30, 29, 28, 27];
+const C_FB = 'BRUFLD'; // new colour for old colour, indexed by U,R,F,D,L,B
+const FM_FB = [2, 1, 3, 5, 4, 0];
+const P_RL = [42, 39, 36, 43, 40, 37, 44, 41, 38, 6, 3, 0, 7, 4, 1, 8, 5, 2, 24, 21, 18, 25, 22, 19, 26, 23, 20, 15, 12, 9, 16, 13, 10, 17, 14, 11, 33, 30, 27, 34, 31, 28, 35, 32, 29, 47, 50, 53, 46, 49, 52, 45, 48, 51];
+const C_RL = 'LUFRDB';
+const FM_RL = [1, 3, 2, 4, 0, 5];
+function relabelCube(s, P, C) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[P[i]] = C[FACES.indexOf(s[i])];
+  return out.join('');
+}
+function mapMovesBack(moves, FM) {
+  return simplify(moves.map((m) => FM[(m / 3) | 0] * 3 + (m % 3)));
+}
+function solveAllAxes(s) {
+  let best = solveCube(parseCube(s)) || [];
+  for (const [P, C, FM] of [[P_FB, C_FB, FM_FB], [P_RL, C_RL, FM_RL]]) {
+    const m2 = solveCube(parseCube(relabelCube(s, P, C)));
+    if (m2) {
+      const mapped = mapMovesBack(m2, FM);
+      if (!best.length || mapped.length < best.length) best = mapped;
+    }
+  }
+  return best;
+}
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const s = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-  const cube = parseCube(s);
-  const moves = solveCube(cube) || [];
+  const moves = solveAllAxes(s);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map((m) => MOVE_NAME[m]).join(' ') + '\n');
 }
